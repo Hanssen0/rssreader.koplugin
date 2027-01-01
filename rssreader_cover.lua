@@ -14,9 +14,9 @@ and returns it as PNG bytes, ready to be stored in the EPUB and pointed at by
 the book), so font sizes are given in canvas pixels and un-scaled from the
 running device DPI before being handed to Font:getFace().
 
-Text fitting is adapted from the fallback cover patch: shrink the font until
-the widest word fits, wrap to a line limit, then truncate the last line with an
-ellipsis rather than trying to squeeze the whole title in.
+Text fitting is adapted from the fallback cover patch: wrap at word boundaries
+where possible, split overlong words at UTF-8 character boundaries, and use an
+ellipsis when the title still exceeds the line limit at the minimum font size.
 ]==]
 
 local Blitbuffer = require("ffi/blitbuffer")
@@ -74,74 +74,35 @@ local function textWidth(face, text, bold)
     return RenderText:sizeUtf8Text(0, false, face, text, false, bold).x
 end
 
--- Step the font size down until the widest single word fits max_w.
-local function shrinkToFit(text, font, size, min_size, bold, max_w)
-    local widest_w, widest_word = 0, nil
-    for w in text:gmatch("%S+") do
-        local ww = textWidth(getFace(font, size), w, bold)
-        if ww > widest_w then widest_w, widest_word = ww, w end
-    end
-    if not widest_word or widest_w <= max_w then return size end
-    while size > min_size do
-        size = size - 1
-        if textWidth(getFace(font, size), widest_word, bold) <= max_w then break end
-    end
-    return size
-end
-
--- Wrap to at most max_lines. Returns the lines ({text, w}); anything that did
--- not fit is marked by ellipsizing the last line.
+-- Wrap to at most max_lines, preferring whitespace but allowing a break
+-- within a word (e.g. CJK text without spaces). The renderer returns a
+-- width-fitting UTF-8 prefix; only the final line may be ellipsized.
 local function wrapLines(text, face, bold, max_w, max_lines)
-    local lines, words = {}, {}
-    for w in text:gmatch("%S+") do table.insert(words, w) end
+    local lines = {}
+    local remaining = text
+    while remaining ~= "" and #lines < max_lines do
+        local line = RenderText:getSubTextByWidth(remaining, face, max_w, false, bold)
+        if line == "" then break end
 
-    local space_w = textWidth(face, " ", bold)
-    local cur_text, cur_w = "", 0
-    local truncated = false
-
-    local function flush()
-        if cur_text ~= "" then
-            table.insert(lines, { text = cur_text, w = cur_w })
-            cur_text, cur_w = "", 0
-        end
-    end
-
-    for i, word in ipairs(words) do
-        local word_w = textWidth(face, word, bold)
-        if word_w > max_w then
-            -- A single word wider than the line: hard-truncate it.
-            flush()
-            if #lines >= max_lines then truncated = true; break end
-            local cut = RenderText:truncateTextByWidth(word, face, max_w, false, bold)
-            table.insert(lines, { text = cut, w = textWidth(face, cut, bold) })
-            if i < #words then truncated = true end
-        elseif cur_text == "" then
-            cur_text, cur_w = word, word_w
-        elseif cur_w + space_w + word_w <= max_w then
-            cur_text = cur_text .. " " .. word
-            cur_w = cur_w + space_w + word_w
-        else
-            flush()
-            if #lines >= max_lines then
-                truncated = true
-                break
+        local rest = remaining:sub(#line + 1)
+        if rest ~= "" then
+            if #lines + 1 == max_lines then
+                line = RenderText:truncateTextByWidth(remaining, face, max_w, false, bold)
+                lines[#lines + 1] = { text = line, w = textWidth(face, line, bold) }
+                return lines, true
             end
-            cur_text, cur_w = word, word_w
+            -- If the next character is not a space, the cut may be inside
+            -- a word. Prefer its preceding space if one fits on this line.
+            if not rest:match("^%s") and not line:match("%s$") then
+                line = line:match("^(.*)%s%S+$") or line
+                rest = remaining:sub(#line + 1)
+            end
         end
+        line = line:gsub("%s+$", "")
+        lines[#lines + 1] = { text = line, w = textWidth(face, line, bold) }
+        remaining = rest:gsub("^%s+", "")
     end
-    if #lines < max_lines then
-        flush()
-    elseif cur_text ~= "" then
-        truncated = true
-    end
-
-    if truncated and #lines > 0 then
-        local last = lines[#lines]
-        local cut = RenderText:truncateTextByWidth(last.text, face, max_w, false, bold)
-        lines[#lines] = { text = cut, w = textWidth(face, cut, bold) }
-    end
-
-    return lines
+    return lines, remaining ~= ""
 end
 
 -- Measure a text block without drawing it: returns a table the drawer consumes.
@@ -151,31 +112,34 @@ local function measureBlock(text, spec, max_w, max_h)
     text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
     if text == "" then return nil end
 
-    local size = shrinkToFit(text, spec.font, spec.max, spec.min, spec.bold, max_w)
-    local face = getFace(spec.font, size)
-    local ref = RenderText:sizeUtf8Text(0, false, face, "Ag", false, spec.bold)
-    local line_h = ref.y_top + ref.y_bottom
-    local gap = math.max(2, math.floor(size * LINE_GAP_RATIO))
+    -- Fit the wrapped block rather than shrinking a whole unspaced title
+    -- until it fits on just one line.
+    for size = spec.max, spec.min, -1 do
+        local face = getFace(spec.font, size)
+        local ref = RenderText:sizeUtf8Text(0, false, face, "Ag", false, spec.bold)
+        local line_h = ref.y_top + ref.y_bottom
+        local gap = math.max(2, math.floor(size * LINE_GAP_RATIO))
 
-    local max_lines = spec.lines
-    if max_h then
-        local fits = math.floor((max_h + gap) / (line_h + gap))
-        if fits < 1 then return nil end
-        if fits < max_lines then max_lines = fits end
+        local max_lines = spec.lines
+        if max_h then
+            max_lines = math.min(max_lines, math.floor((max_h + gap) / (line_h + gap)))
+        end
+
+        if max_lines > 0 then
+            local lines, truncated = wrapLines(text, face, spec.bold, max_w, max_lines)
+            if #lines > 0 and (not truncated or size == spec.min) then
+                return {
+                    lines = lines,
+                    face = face,
+                    bold = spec.bold,
+                    y_top = ref.y_top,
+                    line_h = line_h,
+                    gap = gap,
+                    height = #lines * line_h + (#lines - 1) * gap,
+                }
+            end
+        end
     end
-
-    local lines = wrapLines(text, face, spec.bold, max_w, max_lines)
-    if #lines == 0 then return nil end
-
-    return {
-        lines = lines,
-        face = face,
-        bold = spec.bold,
-        y_top = ref.y_top,
-        line_h = line_h,
-        gap = gap,
-        height = #lines * line_h + (#lines - 1) * gap,
-    }
 end
 
 -- Draw a measured block, each line centered horizontally inside [x, x + w].
