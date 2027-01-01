@@ -513,6 +513,21 @@ function utils.formatStoryDate(story, include_time)
     return nil
 end
 
+-- Count UTF-8 characters rather than bytes for text shown in the menu.
+local function truncateUtf8Chars(text, max_chars)
+    if #text <= max_chars then
+        return text
+    end
+    local count = 0
+    for pos in text:gmatch("()" .. util.UTF8_CHAR_PATTERN) do
+        count = count + 1
+        if count > max_chars then
+            return text:sub(1, pos - 1)
+        end
+    end
+    return text
+end
+
 function utils.decoratedStoryTitle(story, decorate)
     local title = utils.replaceRightSingleQuoteEntities(story.story_title or story.title or _("Untitled story"))
     if decorate and utils.isUnread(story) then
@@ -523,10 +538,7 @@ function utils.decoratedStoryTitle(story, decorate)
     end
 
     if (story._from_virtual_feed or story._is_from_virtual_feed) and story.feed_title and story.feed_title ~= "" then
-        local feed_prefix = story.feed_title
-        if #feed_prefix > 5 then
-            feed_prefix = feed_prefix:sub(1, 5)
-        end
+        local feed_prefix = truncateUtf8Chars(story.feed_title, 5)
         title = "[" .. feed_prefix .. "]" .. " • " .. title
     end  
 
@@ -551,8 +563,9 @@ function utils.storySnippet(story, max_chars)
     if plain == "" then
         return nil
     end
-    if #plain > max_chars then
-        plain = plain:sub(1, max_chars) .. "…"
+    local truncated = truncateUtf8Chars(plain, max_chars)
+    if truncated ~= plain then
+        plain = truncated .. "…"
     end
     return utils.replaceRightSingleQuoteEntities(plain)
 end
