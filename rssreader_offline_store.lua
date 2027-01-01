@@ -129,14 +129,44 @@ function OfflineStore.applyRetention(manifest, mode)
     return removed_paths
 end
 
--- A download inserts its stories above the ones already there, in the order
--- it fetched them (newest first), so the list reads newest to oldest.
+-- A download inserts its stories above the ones already there, in fetch
+-- order. The offline list sorts dated stories across download runs.
 -- insert_at is where the current run's next story goes.
 function OfflineStore.insertStory(manifest, story, insert_at)
     manifest.stories = manifest.stories or {}
     insert_at = math.min(math.max(insert_at or 1, 1), #manifest.stories + 1)
     table.insert(manifest.stories, insert_at, story)
     return insert_at + 1
+end
+
+-- Remote backends store publication timestamps in milliseconds, including in
+-- old manifests. Keep the existing order for equal or unavailable timestamps
+-- (local feeds may have only an unparsed date string).
+local function storyTimestamp(entry)
+    local story = entry.story or {}
+    for _, field in ipairs({ "timestamp", "created_on_time", "date" }) do
+        local value = tonumber(story[field])
+        if value and value > 0 and value < math.huge then
+            return value
+        end
+    end
+end
+
+function OfflineStore.sortStories(manifest)
+    local stories = manifest.stories or {}
+    local ordered = {}
+    for index, entry in ipairs(stories) do
+        ordered[index] = { entry = entry, timestamp = storyTimestamp(entry), index = index }
+    end
+    table.sort(ordered, function(a, b)
+        if a.timestamp ~= b.timestamp then
+            return (a.timestamp or -math.huge) > (b.timestamp or -math.huge)
+        end
+        return a.index < b.index
+    end)
+    for index, item in ipairs(ordered) do
+        stories[index] = item.entry
+    end
 end
 
 function OfflineStore.unreadCount(manifest)
@@ -331,6 +361,9 @@ function OfflineStore.loadManifest(dir)
         return nil
     end
     manifest.stories = type(manifest.stories) == "table" and manifest.stories or {}
+    -- Every reader of a manifest gets the same publication order, including
+    -- code that reloads it while a menu is open.
+    OfflineStore.sortStories(manifest)
     manifest.dir = dir
     return manifest
 end
