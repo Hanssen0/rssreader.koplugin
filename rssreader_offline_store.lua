@@ -181,6 +181,13 @@ function OfflineStore.queueReadState(queue, item)
     return queue
 end
 
+-- Pending edits have whole-second device timestamps. Without a reliable
+-- comparison, or on a tie, retain the local edit.
+function OfflineStore.localReadWins(item, server_changed_at)
+    return type(item.changed_at) ~= "number" or type(server_changed_at) ~= "number"
+        or item.changed_at >= math.floor(server_changed_at)
+end
+
 -- Set of the story keys of this account waiting to be sent as read.
 function OfflineStore.readKeysInQueue(queue, account_name)
     local keys = {}
@@ -295,6 +302,21 @@ function OfflineStore.setSyncMode(mode)
     writeSettings(settings)
 end
 
+-- Account-wide cursor for Miniflux read-state pulls. It only advances
+-- after all matching cached entries and the pending queue are saved.
+function OfflineStore.getReadSyncCursor(account_name)
+    local cursors = readSettings().read_sync_cursors or {}
+    return tonumber(cursors[account_name])
+end
+
+function OfflineStore.setReadSyncCursor(account_name, cursor)
+    local settings = readSettings()
+    local cursors = settings.read_sync_cursors or {}
+    cursors[account_name] = cursor
+    settings.read_sync_cursors = cursors
+    writeSettings(settings)
+end
+
 -- ────────────────────────────────────────────────────────────
 -- Disk
 -- ────────────────────────────────────────────────────────────
@@ -314,21 +336,30 @@ function OfflineStore.ensureDir(dir)
     return dir
 end
 
-function OfflineStore.loadManifest(dir)
-    local file = io.open(dir .. "/" .. MANIFEST_NAME, "r")
+-- Return an error separately from a genuinely absent file. A sync must
+-- never advance its checkpoint just because an existing manifest is unreadable.
+local function readJSON(path)
+    local file, err, errno = io.open(path, "r")
     if not file then
-        return nil
+        if errno == 2 then return nil end
+        return nil, err or "Cannot open file"
     end
-    local content = file:read("*all")
-    file:close()
-    if not content or content == "" then
-        return nil
+    local content, read_err = file:read("*all")
+    local closed, close_err = file:close()
+    if not content or not closed then return nil, read_err or close_err or "Cannot read file" end
+    local ok, data = pcall(require("common/json").decode, content)
+    if not ok or type(data) ~= "table" then return nil, "Unreadable JSON" end
+    return data
+end
+
+function OfflineStore.loadManifest(dir, strict)
+    local manifest, err = readJSON(dir .. "/" .. MANIFEST_NAME)
+    if not manifest then
+        if err then require("logger").warn("RSSReader Offline", "Unreadable manifest in", dir) end
+        return nil, err
     end
-    local json = require("common/json")
-    local ok, manifest = pcall(json.decode, content)
-    if not ok or type(manifest) ~= "table" then
-        require("logger").warn("RSSReader Offline", "Unreadable manifest in", dir)
-        return nil
+    if strict and type(manifest.stories) ~= "table" then
+        return nil, "Invalid manifest stories"
     end
     manifest.stories = type(manifest.stories) == "table" and manifest.stories or {}
     manifest.dir = dir
@@ -353,9 +384,12 @@ function OfflineStore.saveManifest(dir, manifest)
     if not file then
         return false
     end
-    file:write(encoded)
-    file:close()
-    os.remove(path)
+    local written = file:write(encoded)
+    local closed = file:close()
+    if not written or not closed then
+        os.remove(tmp_path)
+        return false
+    end
     return os.rename(tmp_path, path) and true or false
 end
 
@@ -364,24 +398,26 @@ local function pendingPath()
 end
 
 function OfflineStore.loadPending()
-    local file = io.open(pendingPath(), "r")
-    if not file then
-        return {}
+    local queue, err = readJSON(pendingPath())
+    if queue then
+        for index, item in pairs(queue) do
+            if type(index) ~= "number" or index < 1 or index > #queue or type(item) ~= "table"
+                    or type(item.account) ~= "string" or type(item.key) ~= "string"
+                    or type(item.read) ~= "boolean" or type(item.story) ~= "table" then
+                return {}, "Invalid pending read states"
+            end
+        end
     end
-    local content = file:read("*all")
-    file:close()
-    local ok, queue = pcall(require("common/json").decode, content or "")
-    if not ok or type(queue) ~= "table" then
-        return {}
-    end
-    return queue
+    return queue or {}, err
 end
 
 function OfflineStore.savePending(queue)
     OfflineStore.ensureDir(OfflineStore.rootDir())
     if #queue == 0 then
-        os.remove(pendingPath())
-        return true
+        local path = pendingPath()
+        local mode, _, errno = require("libs/libkoreader-lfs").attributes(path, "mode")
+        if not mode then return errno == 2 end
+        return os.remove(path) and true or false
     end
     local ok, encoded = pcall(require("common/json").encode, queue)
     if not ok then
@@ -392,9 +428,12 @@ function OfflineStore.savePending(queue)
     if not file then
         return false
     end
-    file:write(encoded)
-    file:close()
-    os.remove(pendingPath())
+    local written = file:write(encoded)
+    local closed = file:close()
+    if not written or not closed then
+        os.remove(tmp_path)
+        return false
+    end
     return os.rename(tmp_path, pendingPath()) and true or false
 end
 
@@ -405,21 +444,35 @@ function OfflineStore.removeFiles(paths)
 end
 
 -- Every feed that has a manifest, sorted by account then title.
-function OfflineStore.listFeeds()
+function OfflineStore.listFeeds(account_name)
+    -- A damaged directory of another account must not block this account.
+    -- Prefix collisions are conservatively treated as potentially ours.
+    local prefix = account_name and tostring(account_name):gsub("[^%w]", "_"):sub(1, 24) .. "__"
     local lfs = require("libs/libkoreader-lfs")
     local root = OfflineStore.rootDir()
     local feeds = {}
-    if lfs.attributes(root, "mode") ~= "directory" then
-        return feeds
+    local mode, err, errno = lfs.attributes(root, "mode")
+    if mode ~= "directory" then
+        return feeds, errno ~= 2 and err or nil
     end
-    for name in lfs.dir(root) do
-        if name ~= "." and name ~= ".." then
+    local read_error
+    local ok, iter, state = pcall(lfs.dir, root)
+    if not ok then return feeds, iter end
+    for name in iter, state do
+        if name ~= "." and name ~= ".." and (not prefix or name:sub(1, #prefix) == prefix) then
             local dir = root .. "/" .. name
-            if lfs.attributes(dir, "mode") == "directory" then
-                local manifest = OfflineStore.loadManifest(dir)
+            local mode, err, errno = lfs.attributes(dir, "mode")
+            if mode == "directory" then
+                local manifest, err = OfflineStore.loadManifest(dir, true)
                 if manifest then
-                    table.insert(feeds, manifest)
+                    if not account_name or manifest.account == account_name then
+                        table.insert(feeds, manifest)
+                    end
+                elseif err then
+                    read_error = err
                 end
+            elseif not mode and errno ~= 2 then
+                read_error = err or "Cannot inspect offline directory"
             end
         end
     end
@@ -430,7 +483,7 @@ function OfflineStore.listFeeds()
         end
         return tostring(a.feed_title or ""):lower() < tostring(b.feed_title or ""):lower()
     end)
-    return feeds
+    return feeds, read_error
 end
 
 -- Total unread across all downloaded feeds (for the account list row).

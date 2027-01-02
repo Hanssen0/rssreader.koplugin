@@ -1206,6 +1206,10 @@ function utils.fetchStoryContent(story, builder, on_complete, options)
     local function start(work)
         if options.worker then
             work()
+        elseif options.already_online then
+            -- The offline runner owns connectivity and must receive a
+            -- completion even if connectivity is lost during its batch.
+            UIManager:nextTick(work)
         else
             NetworkMgr:runWhenOnline(function()
                 UIManager:nextTick(work)

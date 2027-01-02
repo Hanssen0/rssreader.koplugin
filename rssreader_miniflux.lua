@@ -54,6 +54,35 @@ local function joinUrl(base, path)
     return normalized_base .. normalized_path
 end
 
+-- Miniflux returns RFC3339 timestamps. Convert them without interpreting UTC
+-- as the Kindle's local timezone (or rounding away fractional seconds).
+local function parseChangedAt(value)
+    if type(value) ~= "string" then return nil end
+    local y, m, d, h, min, sec, tail = value:match(
+        "^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
+    if not y then return nil end
+    y, m, d, h, min, sec = tonumber(y), tonumber(m), tonumber(d), tonumber(h), tonumber(min), tonumber(sec)
+    local fraction = 0
+    local digits, zone = tail:match("^(%.%d+)(.*)$")
+    if digits then
+        fraction = tonumber(digits)
+        tail = zone
+    end
+    local offset = 0
+    if tail ~= "Z" then
+        local sign, zh, zm = tail:match("^([+-])(%d%d):(%d%d)$")
+        if not sign then return nil end
+        offset = (tonumber(zh) * 60 + tonumber(zm)) * 60 * (sign == "-" and -1 or 1)
+    end
+    -- Gregorian calendar days since the Unix epoch.
+    if m <= 2 then y = y - 1 end
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local doy = math.floor((153 * (m + (m > 2 and -3 or 9)) + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    return (era * 146097 + doe - 719468) * 86400 + h * 3600 + min * 60 + sec + fraction - offset
+end
+
 local function normalizeEntry(entry)
     if type(entry) ~= "table" then
         return {}
@@ -111,6 +140,8 @@ local function normalizeEntry(entry)
         end
     end
     
+    story.changed_at = parseChangedAt(entry.changed_at)
+
     local status = entry.status or ""
     local read_flag = (status == "read")
     story.read = read_flag
@@ -205,7 +236,7 @@ function Miniflux:performRequest(method, path, body_table)
     local numeric_code = tonumber(code)
     if not numeric_code or numeric_code < 200 or numeric_code >= 300 then
         local message = string.format("Miniflux request failed (HTTP %s - %s)", tostring(code), tostring(status))
-        return false, message
+        return false, message, numeric_code
     end
     
     local text = table.concat(response_chunks)
@@ -448,6 +479,75 @@ function Miniflux:fetchStories(feed_id, options)
         stories = stories,
         more_stories = has_more,
     }
+end
+
+-- A new account's cursor must describe the server at the start of a
+-- download, never the historical changed_at of a downloaded entry.
+function Miniflux:getReadSyncWatermark()
+    local ok, data = self:performRequest("GET", "/v1/entries?order=changed_at&direction=desc&limit=1")
+    if not ok then return false, data end
+    if type(data) ~= "table" or type(data.entries) ~= "table" then
+        return false, "Invalid Miniflux entries response"
+    end
+    if #data.entries == 0 then return true, nil end
+    local newest = parseChangedAt(data.entries[1].changed_at)
+    if not newest then return false, "Missing Miniflux changed_at" end
+    return true, math.floor(newest)
+end
+
+-- Check the current state of an entry immediately before uploading a local
+-- edit. The delta pass is bounded, so it cannot authorize a later PUT alone.
+function Miniflux:fetchEntryReadState(id)
+    local ok, entry, code = self:performRequest("GET", "/v1/entries/" .. url.escape(tostring(id)))
+    if not ok then
+        if code == 404 then return true, { missing = true } end
+        return false, entry
+    end
+    if type(entry) ~= "table" or tostring(entry.id) ~= tostring(id) then
+        return false, "Invalid Miniflux entry response"
+    end
+    if entry.status == "removed" then return true, { missing = true } end
+    local changed_at = parseChangedAt(entry.changed_at)
+    if not changed_at or (entry.status ~= "read" and entry.status ~= "unread") then
+        return false, "Invalid Miniflux read state"
+    end
+    return true, { read = entry.status == "read", changed_at = changed_at }
+end
+
+-- Read-state delta for all feeds in an account, including read entries and
+-- entries from hidden feeds. Bound the pass by the newest server timestamp;
+-- page by ID so changes during the pass cannot shift an offset page.
+-- The caller repeats the last second (changed_after/before are exclusive).
+function Miniflux:fetchChangedEntries(changed_after, on_entry)
+    local ok, cursor = self:getReadSyncWatermark()
+    if not ok then return false, cursor end
+    if not cursor then return true, nil end
+    if changed_after == nil then return true, cursor end
+    local data
+    if changed_after > cursor then return true, cursor end
+    local last_id = 0
+    local limit = 100
+    while true do
+        local path = string.format("/v1/entries?changed_after=%d&changed_before=%d&order=id&direction=asc&after_entry_id=%d&limit=%d",
+            changed_after, cursor + 1, last_id, limit)
+        ok, data = self:performRequest("GET", path)
+        if not ok then return false, data end
+        if type(data) ~= "table" or type(data.entries) ~= "table" then
+            return false, "Invalid Miniflux entries response"
+        end
+        for _, entry in ipairs(data.entries) do
+            local id = tonumber(entry.id)
+            local changed_at = parseChangedAt(entry.changed_at)
+            if not id or id <= last_id or not changed_at then
+                return false, "Invalid Miniflux change page"
+            end
+            last_id = id
+            if entry.status == "read" or entry.status == "unread" then
+                on_entry(tostring(entry.id), entry.status == "read", changed_at)
+            end
+        end
+        if #data.entries < limit then return true, cursor end
+    end
 end
 
 function Miniflux:markStoryAsRead(feed_id, story)
